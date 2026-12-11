@@ -474,26 +474,59 @@ async function* parseSSE(response: Response): AsyncIterable<GeminiStreamChunk> {
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let dataLines: string[] = []
+
+  const flushEvent = (): GeminiStreamChunk | null => {
+    if (dataLines.length === 0) return null
+    const payload = dataLines.join('\n')
+    dataLines = []
+    try {
+      return JSON.parse(payload) as GeminiStreamChunk
+    } catch {
+      // Malformed event — skip rather than abort.
+      return null
+    }
+  }
+
+  const processLine = (line: string): GeminiStreamChunk | null => {
+    if (line === '') return flushEvent()
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart())
+    }
+    return null
+  }
+
   try {
     while (true) {
       const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let idx: number
-      while ((idx = buffer.indexOf('\n\n')) >= 0) {
-        const rawMessage = buffer.slice(0, idx)
-        buffer = buffer.slice(idx + 2)
-        const dataLines = rawMessage
-          .split('\n')
-          .filter((l) => l.startsWith('data:'))
-          .map((l) => l.slice(5).trimStart())
-        if (dataLines.length === 0) continue
-        const payload = dataLines.join('\n')
-        try {
-          yield JSON.parse(payload) as GeminiStreamChunk
-        } catch {
-          // Malformed event — skip rather than abort.
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
+
+      let lineStart = 0
+      for (let i = 0; i < buffer.length; i++) {
+        const ch = buffer.charCodeAt(i)
+        if (ch !== 10 && ch !== 13) continue
+        if (ch === 13 && i + 1 === buffer.length && !done) break
+
+        const line = buffer.slice(lineStart, i)
+        if (ch === 13 && i + 1 < buffer.length && buffer.charCodeAt(i + 1) === 10) {
+          i++
         }
+        lineStart = i + 1
+
+        const chunk = processLine(line)
+        if (chunk) yield chunk
+      }
+      buffer = buffer.slice(lineStart)
+
+      if (done) {
+        if (buffer.length > 0) {
+          const chunk = processLine(buffer)
+          if (chunk) yield chunk
+          buffer = ''
+        }
+        const tail = flushEvent()
+        if (tail) yield tail
+        break
       }
     }
   } finally {

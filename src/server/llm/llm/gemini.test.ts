@@ -395,11 +395,20 @@ describe('geminiProvider.chat — request shape', () => {
 // ─── Stream → ChatChunk parsing ─────────────────────────────────────────────
 
 async function chunksFrom(
-  sseBody: string,
+  sseBody: string | string[],
 ): Promise<Array<unknown>> {
   const original = globalThis.fetch
+  const bodyInit: BodyInit = Array.isArray(sseBody)
+    ? new ReadableStream<Uint8Array>({
+        start(controller) {
+          const encoder = new TextEncoder()
+          for (const part of sseBody) controller.enqueue(encoder.encode(part))
+          controller.close()
+        },
+      })
+    : sseBody
   ;(globalThis as any).fetch = async () =>
-    new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    new Response(bodyInit, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
   try {
     const out: unknown[] = []
     for await (const c of geminiProvider.chat(
@@ -491,6 +500,71 @@ describe('geminiProvider.chat — SSE stream parsing', () => {
     const chunks = await chunksFrom(body)
     const finish = chunks[chunks.length - 1] as { usage: { inputTokenDetails?: { cacheReadTokens?: number } } }
     expect(finish.usage.inputTokenDetails?.cacheReadTokens).toBe(80)
+  })
+
+  it('parses CRLF (\\r\\n\\r\\n) event framing used by Google Gemini', async () => {
+    const body = [
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"}]}}]}',
+      '',
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":11}}',
+      '',
+      '',
+    ].join('\r\n')
+    const chunks = await chunksFrom(body)
+    expect(chunks).toEqual([
+      { type: 'text-delta', text: 'Hel' },
+      { type: 'text-delta', text: 'lo' },
+      {
+        type: 'finish',
+        reason: 'stop',
+        usage: {
+          inputTokens: 5,
+          outputTokens: 2,
+          outputTokenDetails: { reasoningTokens: 11 },
+        },
+      },
+    ])
+  })
+
+  it('parses LF and CRLF event separators split across network chunks', async () => {
+    const ev1 = 'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"A"}]}}]}'
+    const ev2 = 'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"B"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}'
+    const expected = [
+      { type: 'text-delta', text: 'A' },
+      { type: 'text-delta', text: 'B' },
+      { type: 'finish', reason: 'stop', usage: { inputTokens: 3, outputTokens: 2 } },
+    ]
+
+    expect(await chunksFrom([`${ev1}\n`, `\n${ev2}\n`, '\n'])).toEqual(expected)
+    expect(await chunksFrom([`${ev1}\r`, `\n\r\n${ev2}\r\n`, `\r\n`])).toEqual(expected)
+    expect(await chunksFrom([`${ev1}\r\n`, `\r\n${ev2}\r\n\r\n`])).toEqual(expected)
+    expect(await chunksFrom([`${ev1}\r\n\r`, `\n${ev2}\r\n\r\n`])).toEqual(expected)
+
+    const fullCrlf = `${ev1}\r\n\r\n${ev2}\r\n\r\n`
+    expect(await chunksFrom(Array.from(fullCrlf))).toEqual(expected)
+  })
+
+  it('does not falsely split a multi-line data event when a single CRLF is split across chunks', async () => {
+    const chunks = await chunksFrom([
+      'data: {"candidates":[{"content":{"role":"model",\r',
+      '\ndata: "parts":[{"text":"multi"}]},"finishReason":"STOP"}]}\r\n\r\n',
+    ])
+    expect(chunks).toEqual([
+      { type: 'text-delta', text: 'multi' },
+      { type: 'finish', reason: 'stop', usage: {} },
+    ])
+  })
+
+  it('handles CR-only separators and flushes a complete trailing event at EOF', async () => {
+    const body =
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"one"}]}}]}\r\r' +
+      'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"two"}]},"finishReason":"STOP"}]}'
+    const chunks = await chunksFrom(body)
+    expect(chunks).toEqual([
+      { type: 'text-delta', text: 'one' },
+      { type: 'text-delta', text: 'two' },
+      { type: 'finish', reason: 'stop', usage: {} },
+    ])
   })
 })
 
